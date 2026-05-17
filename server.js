@@ -181,6 +181,62 @@ app.get('/api/recipe/:id', async (req, res) => {
   }
 });
 
+// ─── ROUTE: AI Suggestions — "what else do you need?" ────────────────────────
+// GET /api/suggestions?ingredients=chicken,garlic
+// Finds the top near-match recipe and tells you what's missing to complete it
+app.get('/api/suggestions', async (req, res) => {
+  const { ingredients } = req.query;
+  if (!ingredients) return res.status(400).json({ error: 'ingredients required' });
+
+  const userIngredients = ingredients.split(',').map(i => i.trim().toLowerCase()).filter(Boolean);
+
+  try {
+    // Search for meals matching the user's ingredients
+    const mealMap = new Map();
+    await Promise.all(userIngredients.map(async (ingredient) => {
+      const r = await fetch(`${MEAL_DB}/filter.php?i=${encodeURIComponent(ingredient)}`);
+      const data = await r.json();
+      if (data.meals) data.meals.forEach(m => { if (!mealMap.has(m.idMeal)) mealMap.set(m.idMeal, m); });
+    }));
+
+    if (mealMap.size === 0) return res.json({ suggestions: [] });
+
+    // Get full details for top 10 candidates
+    const ids = Array.from(mealMap.keys()).slice(0, 10);
+    const details = await Promise.all(ids.map(async id => {
+      const r = await fetch(`${MEAL_DB}/lookup.php?i=${id}`);
+      const d = await r.json();
+      return d.meals ? d.meals[0] : null;
+    }));
+
+    // Find the recipe with the best match score (but still has missing ingredients)
+    let bestRecipe = null;
+    let bestScore = -1;
+
+    details.filter(Boolean).forEach(meal => {
+      const { usedIngredients, missedIngredients, score } = scoreMatch(meal, userIngredients);
+      // Only suggest if user has at least 40% of ingredients but is missing some
+      if (score >= 40 && missedIngredients.length > 0 && score > bestScore) {
+        bestScore = score;
+        bestRecipe = { meal, usedIngredients, missedIngredients, score };
+      }
+    });
+
+    if (!bestRecipe) return res.json({ suggestions: [] });
+
+    res.json({
+      suggestions: bestRecipe.missedIngredients.slice(0, 6), // top 6 missing
+      forRecipe: bestRecipe.meal.strMeal,
+      matchScore: Math.round(bestRecipe.score),
+      recipeImage: bestRecipe.meal.strMealThumb,
+    });
+
+  } catch (err) {
+    console.error('Suggestions error:', err);
+    res.status(500).json({ error: 'Could not generate suggestions.' });
+  }
+});
+
 // ─── ROUTE: Categories ────────────────────────────────────────────────────────
 app.get('/api/categories', async (req, res) => {
   try {
